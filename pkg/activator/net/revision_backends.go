@@ -234,15 +234,28 @@ func (rw *revisionWatcher) probeClusterIP(dest string) (bool, error) {
 	return match, err
 }
 
+func (rw *revisionWatcher) canProbePodsDirectly() bool {
+	return rw.podsAddressable && rw.meshMode != netcfg.MeshCompatibilityModeEnabled
+}
+
+func (rw *revisionWatcher) podTargets(d dests) sets.Set[string] {
+	// When kubelet must confirm readiness, even a successful queue-proxy
+	// probe cannot make an unready pod eligible for traffic.
+	if !rw.enableProbeOptimisation {
+		return d.ready
+	}
+	return d.ready.Union(d.notReady)
+}
+
 // probePodIPs will probe the given target Pod IPs and will return
 // the ones that are successfully probed, whether the update was a no-op, or an error.
 // If probing fails but not all errors were compatible with being caused by
-// mesh being enabled, being enabled, notMesh will be true.
-func (rw *revisionWatcher) probePodIPs(ready, notReady sets.Set[string]) (succeeded sets.Set[string], noop bool, notMesh bool, err error) {
-	dests := ready.Union(notReady)
+// mesh being enabled, notMesh will be true.
+func (rw *revisionWatcher) probePodIPs(d dests) (succeeded sets.Set[string], noop bool, notMesh bool, err error) {
+	targets := rw.podTargets(d)
 
 	// Short circuit case where all the current pods are already known to be healthy.
-	if rw.healthyPods.Equal(dests) {
+	if rw.healthyPods.Equal(targets) {
 		return rw.healthyPods, true /*no-op*/, false /* notMesh */, nil
 	}
 
@@ -251,7 +264,7 @@ func (rw *revisionWatcher) probePodIPs(ready, notReady sets.Set[string]) (succee
 		// If Kubernetes marked the pod ready before we managed to probe it, and we're
 		// not also using the probe to sniff whether mesh is enabled, we can just
 		// trust Kubernetes and mark "Ready" pods healthy without probing.
-		for r := range ready {
+		for r := range d.ready {
 			healthy.Insert(r)
 		}
 	}
@@ -263,10 +276,10 @@ func (rw *revisionWatcher) probePodIPs(ready, notReady sets.Set[string]) (succee
 	// Empty errgroup is used as cancellation on first error is not desired, all probes should be
 	// attempted even if one fails.
 	var probeGroup errgroup.Group
-	healthyDests := make(chan string, dests.Len())
+	healthyDests := make(chan string, targets.Len())
 
 	var sawNotMesh atomic.Bool
-	for dest := range dests {
+	for dest := range targets {
 		if healthy.Has(dest) {
 			// If we already know it's healthy we don't need to probe again.
 			continue
@@ -274,7 +287,7 @@ func (rw *revisionWatcher) probePodIPs(ready, notReady sets.Set[string]) (succee
 
 		probeGroup.Go(func() error {
 			ok, notMesh, err := rw.probe(ctx, dest)
-			if ok && (ready.Has(dest) || rw.enableProbeOptimisation) {
+			if ok {
 				healthyDests <- dest
 			}
 			if notMesh {
@@ -293,10 +306,9 @@ func (rw *revisionWatcher) probePodIPs(ready, notReady sets.Set[string]) (succee
 		healthy.Insert(d)
 	}
 
-	for d := range healthy {
-		if !dests.Has(d) {
-			// Remove destinations that are no longer in the ready/notReady set.
-			healthy.Delete(d)
+	for dest := range healthy {
+		if !targets.Has(dest) {
+			healthy.Delete(dest)
 		}
 	}
 
@@ -330,16 +342,17 @@ func (rw *revisionWatcher) checkDests(curDests, prevDests dests) {
 
 	// If we have discovered (or have been told via meshMode) that this revision
 	// cannot be probed directly do not spend time trying.
-	if rw.podsAddressable && rw.meshMode != netcfg.MeshCompatibilityModeEnabled {
-		// reprobe set contains the targets that moved from ready to non-ready set.
-		// so they have to be re-probed.
-		reprobe := curDests.becameNonReady(prevDests)
+	if rw.canProbePodsDirectly() {
+		// Without probe optimisation, pods that lost readiness are no
+		// longer targets and probePodIPs removes them from the healthy set.
+		var reprobe sets.Set[string]
+		if rw.enableProbeOptimisation {
+			reprobe = curDests.becameNonReady(prevDests)
+		}
 		if len(reprobe) > 0 {
 			rw.logger.Infow("Need to reprobe pods who became non-ready",
 				zap.Object("IPs", logging.StringSet(reprobe)))
-			// Trim the pods that migrated to the non-ready set from the
-			// ready set from the healthy pods. They will automatically
-			// probed below.
+			// Invalidate cached results so these pods are probed again.
 			for p := range reprobe {
 				rw.healthyPods.Delete(p)
 			}
@@ -347,7 +360,7 @@ func (rw *revisionWatcher) checkDests(curDests, prevDests dests) {
 		// First check the pod IPs. If we can individually address
 		// the Pods we should go that route, since it permits us to do
 		// precise load balancing in the throttler.
-		hs, noop, notMesh, err := rw.probePodIPs(curDests.ready, curDests.notReady)
+		hs, noop, notMesh, err := rw.probePodIPs(curDests)
 		if err != nil {
 			rw.logger.Warnw("Failed probing pods", zap.Object("curDests", curDests), zap.Error(err))
 			// We dont want to return here as an error still affects health states.
@@ -371,6 +384,11 @@ func (rw *revisionWatcher) checkDests(curDests, prevDests dests) {
 		// We didn't get any pods, but we know the mesh is not enabled since we got
 		// a non-mesh status code while probing, so we don't want to fall back.
 		if notMesh {
+			return
+		}
+		// Waiting for Kubernetes readiness is not a failed Pod IP probe.
+		// There is no reason to fall back to the ClusterIP yet.
+		if !rw.enableProbeOptimisation && len(curDests.ready) == 0 {
 			return
 		}
 	}
@@ -432,7 +450,11 @@ func (rw *revisionWatcher) run(probeFrequency time.Duration) {
 		rw.logger.Debugw("Revision state", zap.Object("dests", curDests),
 			zap.Object("healthy", logging.StringSet(rw.healthyPods)),
 			zap.Bool("clusterIPHealthy", rw.clusterIPHealthy))
-		if len(curDests.ready)+len(curDests.notReady) > 0 && (!rw.clusterIPHealthy && !curDests.ready.Union(curDests.notReady).Equal(rw.healthyPods)) {
+		needsProbe := !rw.clusterIPHealthy && len(curDests.ready)+len(curDests.notReady) > 0
+		if needsProbe && rw.canProbePodsDirectly() {
+			needsProbe = !rw.podTargets(curDests).Equal(rw.healthyPods)
+		}
+		if needsProbe {
 			rw.logger.Debug("Probing on timer")
 			tickCh = timer.C
 		} else {

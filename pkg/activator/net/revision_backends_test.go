@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -133,6 +134,7 @@ func TestRevisionWatcher(t *testing.T) {
 		noPodAddressability   bool // This keeps the test defs shorter.
 		usePassthroughLb      bool
 		meshMode              netcfg.MeshCompatibilityMode
+		waitForPodReady       bool
 	}{{
 		name:  "single healthy podIP",
 		dests: dests{ready: sets.New("128.0.0.1:1234")},
@@ -383,6 +385,21 @@ func TestRevisionWatcher(t *testing.T) {
 			}},
 		},
 	}, {
+		name:                "mesh auto falls back when the only ready pod is unreachable",
+		dests:               dests{ready: sets.New("128.0.0.1:1234"), notReady: sets.New("128.0.0.2:1234")},
+		clusterPort:         corev1.ServicePort{Name: "http", Port: 1234},
+		clusterIP:           "129.0.0.1",
+		waitForPodReady:     true,
+		meshMode:            netcfg.MeshCompatibilityModeAuto,
+		noPodAddressability: true,
+		expectUpdates: []revisionDestsUpdate{{
+			ClusterIPDest: "129.0.0.1:1234",
+			Dests:         sets.New("128.0.0.1:1234"),
+		}},
+		probeHostResponses: map[string][]activatortest.FakeResponse{
+			"128.0.0.1:1234": {{Code: meshErrorStatusCode}},
+		},
+	}, {
 		name:  "clusterIP ready, pod fails with non-mesh error then succeeds",
 		dests: dests{ready: sets.New("128.0.0.1:1234")},
 		clusterPort: corev1.ServicePort{
@@ -554,7 +571,7 @@ func TestRevisionWatcher(t *testing.T) {
 				informer.Lister(),
 				tc.usePassthroughLb, // usePassthroughLb
 				tc.meshMode,
-				true,
+				!tc.waitForPodReady,
 				logger)
 			rw.clusterIPHealthy = tc.initialClusterIPState
 
@@ -643,6 +660,67 @@ func epNotReady(revL string, port int32, portName string, readyIps, notReadyIps 
 			},
 		},
 		Subsets: []corev1.EndpointSubset{*epSubset(port, portName, readyIps, notReadyIps)},
+	}
+}
+
+func TestRevisionBackendManagerProbeTargets(t *testing.T) {
+	revID := types.NamespacedName{Namespace: testNamespace, Name: testRevision}
+	startup := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/startup"}}}
+	for _, tc := range []struct {
+		name      string
+		configure func(*v1.Revision)
+		want      sets.Set[string]
+	}{{
+		name: "startup probe",
+		configure: func(r *v1.Revision) {
+			r.Spec.Containers[0].StartupProbe = startup
+		},
+		want: sets.New("128.0.0.1:1234"),
+	}, {
+		name: "sidecar startup probe",
+		configure: func(r *v1.Revision) {
+			r.Spec.Containers = append(r.Spec.Containers, corev1.Container{Name: "sidecar", StartupProbe: startup})
+		},
+		want: sets.New("128.0.0.1:1234"),
+	}, {
+		name: "exec readiness probe",
+		configure: func(r *v1.Revision) {
+			r.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{}}}
+		},
+		want: sets.New("128.0.0.1:1234"),
+	}, {
+		name:      "queue-proxy can confirm readiness",
+		configure: func(*v1.Revision) {},
+		want:      sets.New("128.0.0.1:1234", "128.0.0.2:1234"),
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel, _ := rtesting.SetupFakeContextWithCancel(t)
+			fake := &activatortest.FakeRoundTripper{}
+			rbm := newRevisionBackendsManagerWithProbeFrequency(ctx, pkgnetwork.RoundTripperFunc(fake.RT),
+				false, netcfg.MeshCompatibilityModeAuto, time.Hour)
+			defer func() {
+				cancel()
+				waitForRevisionBackendManager(t, rbm)
+			}()
+			rev := revision(revID, pkgnet.ProtocolHTTP1, 1, tc.configure)
+			if err := fakerevisioninformer.Get(ctx).Informer().GetIndexer().Add(rev); err != nil {
+				t.Fatal(err)
+			}
+			ep := epNotReady(testRevision, 1234, "http", []string{"128.0.0.1"}, []string{"128.0.0.2"})
+			ep.Namespace = testNamespace
+			rbm.endpointsUpdated(ep)
+			select {
+			case update := <-rbm.updates():
+				if !update.Dests.Equal(tc.want) {
+					t.Errorf("Destinations = %v, want %v", update.Dests, tc.want)
+				}
+				if got := fake.NumProbes.Load(); int(got) != len(tc.want) {
+					t.Errorf("Probed %d pods, want %d", got, len(tc.want))
+				}
+			case <-time.After(updateTimeout):
+				t.Fatal("Timed out waiting for ready destinations")
+			}
+		})
 	}
 }
 
@@ -1594,6 +1672,61 @@ func TestServiceMoreThanOne(t *testing.T) {
 	}
 }
 
+// A slow probe of an unready pod must not block a subsequent Ready update.
+func TestRevisionWatcherWaitsForKubernetesReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			slow = "10.0.0.1:8012"
+			pod  = "10.0.0.2:8012"
+		)
+		fake := &activatortest.FakeRoundTripper{
+			ProbeHostResponses: map[string][]activatortest.FakeResponse{
+				slow: {{Code: http.StatusOK, Body: queue.Name, Delay: probeFreq / 2}},
+			},
+		}
+		updates := make(chan revisionDestsUpdate, 2)
+		changes := make(chan dests)
+		rw := newRevisionWatcher(t.Context(), types.NamespacedName{Name: testRevision}, pkgnet.ProtocolHTTP1,
+			updates, changes, pkgnetwork.RoundTripperFunc(fake.RT), nil, false,
+			netcfg.MeshCompatibilityModeAuto, false /* enableProbeOptimisation */, TestLogger(t))
+		defer func() {
+			rw.cancel()
+			<-rw.done
+		}()
+		go rw.run(probeFreq)
+
+		changes <- dests{notReady: sets.New(slow, pod)}
+		time.Sleep(probeFreq / 4)
+		synctest.Wait()
+		if got := fake.NumProbes.Load(); got != 0 {
+			t.Errorf("Got %d probes before Kubernetes readiness, want none", got)
+		}
+		if len(updates) != 0 {
+			t.Fatal("Published a backend before Kubernetes readiness")
+		}
+
+		start := time.Now()
+		changes <- dests{ready: sets.New(pod), notReady: sets.New(slow)}
+		update := <-updates
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("Ready update waited %v for a probe of the unready pod", elapsed)
+		}
+		if !update.Dests.Equal(sets.New(pod)) {
+			t.Fatalf("Ready destinations = %v, want %s", update.Dests, pod)
+		}
+
+		time.Sleep(2 * probeFreq)
+		changes <- dests{notReady: sets.New(slow, pod)}
+		if update := <-updates; len(update.Dests) != 0 || update.ClusterIPDest != "" {
+			t.Errorf("Still routing to an unready backend: %v", update)
+		}
+		synctest.Wait()
+		if got := fake.NumProbes.Load(); got != 1 {
+			t.Errorf("Got %d probes, want one probe of the ready pod", got)
+		}
+	})
+}
+
 // More focused test around the probing of pods and the handling of different behaviors
 func TestProbePodIPs(t *testing.T) {
 	type input struct {
@@ -1626,7 +1759,8 @@ func TestProbePodIPs(t *testing.T) {
 					ready:    sets.New("10.10.1.1"),
 					notReady: sets.New("10.10.1.2"),
 				},
-				healthy: sets.New("10.10.1.1", "10.10.1.2"),
+				enableProbeOptimization: true,
+				healthy:                 sets.New("10.10.1.1", "10.10.1.2"),
 			},
 			expected: expected{
 				healthy:   sets.New("10.10.1.1", "10.10.1.2"),
@@ -1713,7 +1847,7 @@ func TestProbePodIPs(t *testing.T) {
 				noop:      false,
 				notMesh:   true,
 				success:   true,
-				numProbes: 2,
+				numProbes: 1,
 			},
 		},
 		{
@@ -1749,9 +1883,9 @@ func TestProbePodIPs(t *testing.T) {
 			expected: expected{
 				healthy:   sets.New("10.10.1.1", "10.10.1.2"),
 				noop:      false,
-				notMesh:   true,
+				notMesh:   false,
 				success:   true,
-				numProbes: 1,
+				numProbes: 0,
 			},
 		},
 		{
@@ -1768,13 +1902,13 @@ func TestProbePodIPs(t *testing.T) {
 			expected: expected{
 				healthy:   sets.New("10.10.1.1"),
 				noop:      false,
-				notMesh:   true,
+				notMesh:   false,
 				success:   true,
-				numProbes: 1,
+				numProbes: 0,
 			},
 		},
 		{
-			name: "no changes with probes",
+			name: "no changes with an unready pod",
 			input: input{
 				current: dests{
 					ready:    sets.New("10.10.1.1"),
@@ -1787,9 +1921,9 @@ func TestProbePodIPs(t *testing.T) {
 			expected: expected{
 				healthy:   sets.New("10.10.1.1"),
 				noop:      true,
-				notMesh:   true,
+				notMesh:   false,
 				success:   true,
-				numProbes: 1,
+				numProbes: 0,
 			},
 		},
 		{
@@ -1857,7 +1991,7 @@ func TestProbePodIPs(t *testing.T) {
 			healthyPods:             input.healthy,
 		}
 
-		healthy, noop, notMesh, err := rw.probePodIPs(input.current.ready, input.current.notReady)
+		healthy, noop, notMesh, err := rw.probePodIPs(input.current)
 		if !healthy.Equal(expected.healthy) {
 			t.Errorf("%s: Healthy does not match, got %v, want %v diff: %s",
 				testName, healthy, expected.healthy, cmp.Diff(healthy, expected.healthy))
